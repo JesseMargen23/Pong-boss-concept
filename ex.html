@@ -1,0 +1,286 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<!-- Locks the viewport so players don't accidentally pinch or zoom while dragging their fingers on mobile -->
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+<title>1-Bit Pong Boss Survival</title>
+<style>
+body { 
+    margin: 0; 
+    background: #000; 
+    display: flex; 
+    flex-direction: column; 
+    justify-content: center; 
+    align-items: center; 
+    height: 100vh; 
+    overflow: hidden; 
+    font-family: 'Courier New', Courier, monospace; 
+    user-select: none; 
+    touch-action: none; /* Prevents mobile browser from dragging the whole webpage around */
+}
+#game-container { 
+    position: relative; 
+    border: 4px double white; 
+    padding: 4px; 
+    background: #000; 
+    width: 95vw; 
+    max-width: 800px; 
+    box-sizing: border-box; 
+    transition: max-width 0.5s ease; 
+}
+canvas { 
+    background: #000; 
+    display: block; 
+    width: 100%; 
+    height: auto; 
+    image-rendering: pixelated; 
+    image-rendering: crisp-edges; 
+}
+#ui { 
+    display: flex; 
+    justify-content: space-between; 
+    color: white; 
+    font-size: 18px; 
+    font-weight: bold; 
+    margin-bottom: 6px; 
+    text-transform: uppercase; 
+}
+</style>
+</head>
+<body>
+<div id="game-container">
+    <div id="ui">
+        <div>LIVES:<span id="lives">3</span></div>
+        <div id="phase-ui">TITLE</div>
+        <div>TIME:<span id="timer">30</span></div>
+    </div>
+    <canvas id="game" width="800" height="600"></canvas>
+</div>
+<script>
+const canvas = document.getElementById("game"), ctx = canvas.getContext("2d");
+ctx.imageSmoothingEnabled = false;
+
+// Engine States
+let gameStarted = false, gameOver = false, win = false;
+let currentPhase = 1, isTransitioning = false, transitionFrames = 0;
+
+// Dynamic Game Timers & Multipliers
+let flashTimer = 0, bonusTextTimer = 0, spawnDelayTimer = 60, timeLeft = 30, lives = 3, laserAlert = 0;
+let parryTimer = 0, parryCooldown = 0;
+
+// Game Actors Setup
+let bosses = [{ x: 320, y: 40, width: 160, height: 24, speed: 3.2 }], bullets = [];
+const paddle = { x: 350, y: 550, width: 100, height: 16, speed: 9 };
+const ball = { x: 393, y: 293, size: 14, dx: 4, dy: 4, maxSpeed: 10 }, keys = {};
+// ==========================================
+// AUDIO SYNTH AND KEYBOARD INTERACTION
+// ==========================================
+let audioCtx = null;
+function initAudio() { if (!audioCtx) audioCtx = new (window.AudioContext || window.webkitAudioContext)(); }
+const sfx = {
+    play(type, freq, endFreq, dur, vol) {
+        initAudio(); if (!audioCtx) return;
+        let o = audioCtx.createOscillator(), g = audioCtx.createGain(); o.type = type;
+        o.frequency.setValueAtTime(freq, audioCtx.currentTime);
+        if (endFreq) o.frequency.exponentialRampToValueAtTime(endFreq, audioCtx.currentTime + dur);
+        g.gain.setValueAtTime(vol, audioCtx.currentTime); g.gain.linearRampToValueAtTime(0.001, audioCtx.currentTime + dur);
+        o.connect(g); g.connect(audioCtx.destination); o.start(); o.stop(audioCtx.currentTime + dur);
+    },
+    playHit() { this.play('triangle', 300, 600, 0.08, 0.15); },
+    playBossHit() { this.play('square', 220, 180, 0.1, 0.1); },
+    playDamage() { this.play('sawtooth', 120, 40, 0.25, 0.2); },
+    playPhaseTransition() { this.play('sawtooth', 150, 800, 0.8, 0.15); },
+    playReward() {
+        initAudio(); if (!audioCtx) return; let now = audioCtx.currentTime;
+        [523.25, 659.25, 783.99].forEach((f, i) => {
+            let o = audioCtx.createOscillator(), g = audioCtx.createGain(); o.type = 'square';
+            o.frequency.setValueAtTime(f, now + (i * 0.06)); g.gain.setValueAtTime(0.08, now + (i * 0.06));
+            g.gain.linearRampToValueAtTime(0.001, now + (i * 0.06) + 0.1); o.connect(g); g.connect(audioCtx.destination);
+            o.start(now + (i * 0.06)); o.stop(now + (i * 0.06) + 0.1);
+        });
+    }
+};
+
+document.addEventListener("keydown", e => { 
+    initAudio(); keys[e.key] = true; 
+    if (!gameStarted && e.key === "Enter") { gameStarted = true; sfx.playReward(); document.getElementById("phase-ui").textContent = "PHASE 1"; }
+    if (gameStarted && !gameOver && !win && e.key === " " && parryCooldown === 0 && parryTimer === 0) { parryTimer = 10; parryCooldown = 45; sfx.play('triangle', 200, 400, 0.05, 0.1); }
+    if ((gameOver || win) && (e.key === "r" || e.key === "R")) resetGame(); 
+});
+document.addEventListener("keyup", e => { keys[e.key] = false; });
+
+// ==========================================
+// MOBILE SMART TOUCH ENGINE INTERACTIVE
+// ==========================================
+function handleTouch(e) {
+    initAudio();
+    if (e.touches.length === 0) return;
+    let touch = e.touches[0];
+    let rect = canvas.getBoundingClientRect();
+    
+    // Scale screen bounding pixel grids to local 800x600 coordinates
+    let relativeX = ((touch.clientX - rect.left) / rect.width) * canvas.width;
+    let relativeY = ((touch.clientY - rect.top) / rect.height) * canvas.height;
+
+    if (!gameStarted) { gameStarted = true; sfx.playReward(); document.getElementById("phase-ui").textContent = "PHASE 1"; return; }
+    if (gameOver || win) { resetGame(); return; }
+
+    // Touching lower grid tracks movement fluidly
+    if (relativeY > 250) {
+        paddle.x = relativeX - (paddle.width / 2);
+    } 
+    // Tapping upper screen sector fires the Parry ring overlay
+    else if (parryCooldown === 0 && parryTimer === 0) {
+        parryTimer = 10; parryCooldown = 45; sfx.play('triangle', 200, 400, 0.05, 0.1);
+    }
+}
+window.addEventListener("touchstart", e => { handleTouch(e); e.preventDefault(); }, { passive: false });
+window.addEventListener("touchmove", e => { handleTouch(e); e.preventDefault(); }, { passive: false });
+// ==========================================
+// GAME CORE LOOP REGULAR CYCLES & TIMERS
+// ==========================================
+function resetGame() {
+    gameOver = false; win = false; currentPhase = 1; isTransitioning = false; gameStarted = true; lives = 3; timeLeft = 30; laserAlert = 0;
+    bullets = []; flashTimer = 0; bonusTextTimer = 0; spawnDelayTimer = 60; canvas.width = 800; parryTimer = 0; parryCooldown = 0;
+    document.getElementById("game-container").style.maxWidth = "800px";
+    bosses = [{ x: 320, y: 40, width: 160, height: 24, speed: 3.2 }];
+    document.getElementById("lives").textContent = lives; document.getElementById("timer").textContent = timeLeft; document.getElementById("phase-ui").textContent = "PHASE 1";
+    paddle.x = 350; ball.x = 393; ball.y = 293; ball.dx = 4; ball.dy = 4; ball.maxSpeed = 10;
+}
+
+// Automated Weapon Firing Speed Loops
+setInterval(() => {
+    if (!gameStarted || gameOver || win || spawnDelayTimer > 0 || isTransitioning) return;
+    bosses.forEach(b => { if(b.speed > 0) bullets.push({ x: b.x + b.width / 2 - 4, y: b.y + b.height, width: 8, height: 16, speed: 5.5 }); });
+}, 750);
+
+// Global Time Limit Countdown Processor
+setInterval(() => {
+    if (!gameStarted || gameOver || win || spawnDelayTimer > 0 || isTransitioning) return;
+    timeLeft--;
+    if (currentPhase === 3 && timeLeft % 4 === 0) { laserAlert = 45; sfx.playBossHit(); }
+    if (timeLeft <= 0) {
+        if (currentPhase === 1 || currentPhase === 2) { isTransitioning = true; transitionFrames = 90; sfx.playPhaseTransition(); bullets = []; }
+        else { timeLeft = 0; win = true; }
+    }
+    document.getElementById("timer").textContent = timeLeft;
+}, 1000);
+
+function activateNextPhase() {
+    isTransitioning = false; if (lives < 3) { lives++; document.getElementById("lives").textContent = lives; sfx.playReward(); }
+    if (currentPhase === 1) {
+        currentPhase = 2; timeLeft = 40; spawnDelayTimer = 60; document.getElementById("phase-ui").textContent = "PHASE 2";
+        document.getElementById("game-container").style.maxWidth = "1000px";
+        ball.x = canvas.width / 2 - 7; ball.y = 293; ball.dx = 4; ball.dy = 4;
+        bosses = [{ x: 200, y: 40, width: 150, height: 24, speed: 3.4 }, { x: 650, y: 40, width: 150, height: 24, speed: 3.4 }];
+    } else if (currentPhase === 2) {
+        currentPhase = 3; timeLeft = 30; spawnDelayTimer = 60; document.getElementById("phase-ui").textContent = "PHASE 3";
+        ball.x = canvas.width / 2 - 7; ball.y = 293; ball.dx = 6; ball.dy = 6; ball.maxSpeed = 13;
+        bosses = [{ x: 100, y: 40, width: 130, height: 24, speed: 3.6 }, { x: 750, y: 40, width: 130, height: 24, speed: 3.6 }, { x: 450, y: 15, width: 100, height: 40, speed: 0 }];
+    }
+    document.getElementById("timer").textContent = timeLeft;
+}
+// ==========================================
+// CORE CALCULATION LOOP (PHYSICS & HITS)
+// ==========================================
+function update() {
+    if (!gameStarted || gameOver || win) return;
+    if (flashTimer > 0) flashTimer--; if (bonusTextTimer > 0) bonusTextTimer--; if (laserAlert > 0) laserAlert--;
+    if (parryTimer > 0) parryTimer--; if (parryCooldown > 0) parryCooldown--;
+
+    if (!isTransitioning) {
+        if (keys["ArrowLeft"]) paddle.x -= paddle.speed; if (keys["ArrowRight"]) paddle.x += paddle.speed;
+    }
+    if (paddle.x < 0) paddle.x = 0; if (paddle.x + paddle.width > canvas.width) paddle.x = canvas.width - paddle.width;
+    if (isTransitioning) { transitionFrames--; if (canvas.width < 1000) canvas.width += 4; if (transitionFrames <= 0) activateNextPhase(); return; }
+    if (spawnDelayTimer > 0) { spawnDelayTimer--; return; }
+
+    ball.x += ball.dx; ball.y += ball.dy;
+    if (ball.x < 0) { ball.x = 0; ball.dx *= -1; sfx.playHit(); }
+    if (ball.x + ball.size > canvas.width) { ball.x = canvas.width - ball.size; ball.dx *= -1; sfx.playHit(); }
+
+    if (ball.y < 0) {
+        ball.y = 0; ball.dy *= -1; timeLeft = Math.max(0, timeLeft - 5);
+        document.getElementById("timer").textContent = timeLeft; flashTimer = 5; bonusTextTimer = 45; sfx.playReward();
+        if (timeLeft <= 0 && currentPhase === 3) win = true;
+    }
+    if (ball.y > canvas.height) {
+        lives--; document.getElementById("lives").textContent = lives; ball.x = canvas.width / 2 - 7; ball.y = 293;
+        ball.dx = 4 * (Math.random() > 0.5 ? 1 : -1); ball.dy = 4; bullets = []; spawnDelayTimer = 60; sfx.playDamage(); if (lives <= 0) gameOver = true;
+    }
+    if (ball.y + ball.size >= paddle.y && ball.y <= paddle.y + paddle.height && ball.x + ball.size >= paddle.x && ball.x <= paddle.x + paddle.width && ball.dy > 0) {
+        ball.dy = -Math.abs(ball.dy); let hp = (ball.x + ball.size / 2) - (paddle.x + paddle.width / 2), nh = hp / (paddle.width / 2); ball.dx = nh * ball.maxSpeed; sfx.playHit();
+    }
+
+    let ballCenter = ball.x + (ball.size / 2), paddleCenter = paddle.x + (paddle.width / 2);
+    bosses.forEach((b, index) => {
+        let bsc = b.x + (b.width / 2);
+        if (index === 0) { if (ballCenter > bsc + 12) b.x += b.speed; else if (ballCenter < bsc - 12) b.x -= b.speed; }
+        else if (index === 1) { if (paddleCenter > bsc + 12) b.x += b.speed; else if (paddleCenter < bsc - 12) b.x -= b.speed; }
+        if (b.x < 0) b.x = 0; if (b.x + b.width > canvas.width) b.x = canvas.width - b.width;
+        if (ball.x + ball.size >= b.x && ball.x <= b.x + b.width && ball.y <= b.y + b.height && ball.y + ball.size >= b.y && ball.dy < 0) { ball.dy = Math.abs(ball.dy); sfx.playBossHit(); }
+    });
+
+    for (let i = bullets.length - 1; i >= 0; i--) {
+        bullets[i].y += bullets[i].speed;
+        if (bullets[i].x + bullets[i].width >= paddle.x && bullets[i].x <= paddle.x + paddle.width && bullets[i].y + bullets[i].height >= paddle.y && bullets[i].y <= paddle.y + paddle.height) {
+            if (parryTimer > 0) { sfx.play('square', 600, 1200, 0.1, 0.2); bullets[i].speed = -12; bullets[i].y -= 25; continue; }
+            lives--; document.getElementById("lives").textContent = lives; bullets.splice(i, 1); sfx.playDamage(); if (lives <= 0) gameOver = true; continue;
+        }
+        if (bullets[i].speed < 0) {
+            bosses.forEach(b => {
+                if (bullets[i].x + bullets[i].width >= b.x && bullets[i].x <= b.x + b.width && bullets[i].y <= b.y + b.height && bullets[i].y + bullets[i].height >= b.y) {
+                    sfx.playBossHit(); timeLeft = Math.max(0, timeLeft - 2); document.getElementById("timer").textContent = timeLeft; bullets.splice(i, 1);
+                }
+            });
+            if (!bullets[i]) continue;
+        }
+        if (bullets[i].y > canvas.height || bullets[i].y < 0) bullets.splice(i, 1);
+    }
+}
+// ==========================================
+// VISUAL RENDERING LOOP (DRAW FRAME)
+// ==========================================
+function draw() {
+    if (flashTimer > 0 && !win && !gameOver) { ctx.fillStyle = "white"; ctx.fillRect(0, 0, canvas.width, canvas.height); return; }
+    ctx.clearRect(0, 0, canvas.width, canvas.height); ctx.fillStyle = "white";
+
+    if (!gameStarted) {
+        ctx.font = "34px 'Courier New'"; ctx.textAlign = "center"; ctx.fillText("PONG: BOSS SURVIVAL", canvas.width / 2, 230);
+        ctx.font = "18px 'Courier New'"; ctx.fillText("SURVIVE THE CLOCK TO WIN", canvas.width / 2, 290);
+        ctx.fillText("TAP SCREEN TO INITIATE", canvas.width / 2, 380); return;
+    }
+
+    if (currentPhase === 3) {
+        ctx.strokeStyle = "rgba(255,255,255,0.15)"; ctx.beginPath(); ctx.moveTo(0, 300); ctx.lineTo(canvas.width, 300); ctx.stroke();
+        if (laserAlert > 0 && Math.floor(laserAlert / 5) % 2 === 0) ctx.fillRect(495, 55, 10, 500);
+    }
+
+    if (parryTimer > 0) { ctx.strokeStyle = "white"; ctx.lineWidth = 4; ctx.strokeRect(paddle.x - 4, paddle.y - 4, paddle.width + 8, paddle.height + 8); }
+    ctx.fillRect(paddle.x, paddle.y, paddle.width, paddle.height);
+    bosses.forEach((b, idx) => { ctx.fillRect(b.x, b.y, b.width, b.height); if (idx === 2) ctx.clearRect(b.x + 10, b.y + 10, b.width - 20, b.height - 20); });
+    
+    if (isTransitioning) {
+        ctx.font = "30px 'Courier New'"; ctx.textAlign = "center"; ctx.fillText(`PHASE ${currentPhase} COMPLETE`, canvas.width / 2, 260);
+        ctx.font = "18px 'Courier New'"; ctx.fillText(currentPhase === 1 ? "WARNING: ARENA EXPANDING..." : "CRITICAL OVERCLOCK INITIATED...", canvas.width / 2, 310); return;
+    }
+    if (spawnDelayTimer === 0 || Math.floor(spawnDelayTimer / 6) % 2 === 0) ctx.fillRect(ball.x, ball.y, ball.size, ball.size);
+    bullets.forEach(b => ctx.fillRect(b.x, b.y, b.width, b.height));
+    if (bonusTextTimer > 0) { ctx.font = "bold 20px 'Courier New'"; ctx.textAlign = "center"; ctx.fillText("-5 SECONDS!", canvas.width / 2, 160); }
+    
+    if (gameOver) {
+        ctx.font = "36px 'Courier New'"; ctx.textAlign = "center"; ctx.fillText("GAME OVER", canvas.width / 2, 260);
+        ctx.font = "18px 'Courier New'"; ctx.fillText("THE CLOCK BEAT YOU.", canvas.width / 2, 310); ctx.fillText("TAP SCREEN TO RETRY", canvas.width / 2, 360);
+    }
+    if (win) {
+        ctx.font = "36px 'Courier New'"; ctx.textAlign = "center"; ctx.fillText("VICTORY!", canvas.width / 2, 260);
+        ctx.font = "18px 'Courier New'"; ctx.fillText("YOU SURVIVED ALL PHASES.", canvas.width / 2, 310); ctx.fillText("TAP SCREEN TO REPLAY", canvas.width / 2, 360);
+    }
+}
+
+function gameLoop() { update(); draw(); requestAnimationFrame(gameLoop); }
+gameLoop();
+</script>
+</body>
+</html>
